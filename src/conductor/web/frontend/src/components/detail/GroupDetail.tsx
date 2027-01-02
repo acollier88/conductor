@@ -153,12 +153,8 @@ function ForEachItemRow({ groupName, item }: { groupName: string; item: ForEachI
   const subworkflowContexts = useViewedSubworkflowContexts();
   const navigateIntoSubworkflow = useWorkflowStore((s) => s.navigateIntoSubworkflow);
 
-  // For-each iterations of a workflow-type agent get their own
-  // SubworkflowContext, keyed by `${groupName}[${item.key}]`. When one
-  // exists, surface a "Dive In" affordance so the iteration's nested
-  // workflow is reachable from the group detail panel (parity with the
-  // single-iteration WorkflowNode dive-in).
-  const iterationSlotKey = `${groupName}[${item.key}]`;
+  // Older recordings lack the item field; fall back to the legacy key only there.
+  const iterationSlotKey = item.slotKey ?? `${groupName}[${item.key}]`;
   const iterationContext = subworkflowContexts.find((c) => c.slotKey === iterationSlotKey);
   const canDiveIn = !!iterationContext;
 

@@ -107,6 +107,7 @@ export interface IterationSnapshot {
 export interface ForEachItemData {
   key: string;
   index: number;
+  slotKey?: string;
   status: 'running' | 'completed' | 'failed';
   elapsed?: number;
   tokens?: number;
@@ -502,6 +503,7 @@ interface WorkflowState {
 
   /** A reveal originating outside ReactFlow (for example, the decisions panel). */
   revealRequest: NodeRevealRequest | null;
+  lastRevealRequestId: number;
   /** User-controlled panel preference for the current page session. */
   pendingPanelCollapsed: boolean;
   /** Increments only for user navigation; pending deep links must yield to it. */
@@ -518,7 +520,7 @@ interface WorkflowState {
   // Actions
   processEvent: (event: WorkflowEvent) => void;
   replayState: (events: WorkflowEvent[]) => void;
-  selectNode: (name: string | null) => void;
+  selectNode: (name: string | null, userInitiated?: boolean) => void;
   cancelPendingDeepLink: () => void;
   setWsStatus: (status: WsStatus) => void;
   setWsAuthFailed: (failed: boolean) => void;
@@ -981,6 +983,7 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   viewContextPath: [],
   expandedContexts: new Set<string>(),
   revealRequest: null,
+  lastRevealRequestId: 0,
   pendingPanelCollapsed: false,
   userSelectionVersion: 0,
   replayMode: false,
@@ -1179,8 +1182,11 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
     });
   },
 
-  selectNode: (name: string | null) => {
-    set({ selectedNode: name });
+  selectNode: (name: string | null, userInitiated = true) => {
+    set(() => ({
+      selectedNode: name,
+      ...(userInitiated ? { revealRequest: null } : {}),
+    }));
   },
 
   cancelPendingDeepLink: () => {
@@ -1227,12 +1233,10 @@ export const useWorkflowStore = create<WorkflowState>((set, get) => ({
   },
 
   requestNodeReveal: (target) => {
-    set((state) => ({
-      revealRequest: {
-        ...target,
-        id: (state.revealRequest?.id ?? 0) + 1,
-      },
-    }));
+    set((state) => {
+      const id = state.lastRevealRequestId + 1;
+      return { revealRequest: { ...target, id }, lastRevealRequestId: id };
+    });
   },
 
   clearNodeReveal: (requestId) => {
@@ -2546,6 +2550,7 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     nd.for_each_items.push({
       key: data.item_key ?? String(data.index),
       index: data.index,
+      slotKey: data.slot_key,
       status: 'running',
       activity: [],
     });
@@ -2561,8 +2566,10 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const nd = ensureNode(t.nodes, data.group_name, 'for_each_group');
     if (nd.for_each_items) {
       const itemKey = data.item_key ?? String(data.index);
-      const item = nd.for_each_items.find((i) => i.key === itemKey);
+      const item = nd.for_each_items.find((i) => i.index === data.index) ??
+        nd.for_each_items.find((i) => i.key === itemKey);
       if (item) {
+        if (data.slot_key) item.slotKey = data.slot_key;
         item.status = 'completed';
         item.elapsed = data.elapsed;
         item.tokens = data.tokens;
@@ -2584,8 +2591,10 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const nd = ensureNode(t.nodes, data.group_name, 'for_each_group');
     if (nd.for_each_items) {
       const itemKey = data.item_key ?? String(data.index);
-      const item = nd.for_each_items.find((i) => i.key === itemKey);
+      const item = nd.for_each_items.find((i) => i.index === data.index) ??
+        nd.for_each_items.find((i) => i.key === itemKey);
       if (item) {
+        if (data.slot_key) item.slotKey = data.slot_key;
         item.status = 'failed';
         item.elapsed = data.elapsed;
         item.error_type = data.error_type;
@@ -2745,6 +2754,15 @@ const eventHandlers: Record<string, (state: MutableState, data: Record<string, u
     const slotKey =
       data.slot_key ??
       (data.item_key != null ? `${data.agent_name}[${data.item_key}]` : data.agent_name);
+
+    if (data.item_key != null && data.iteration != null) {
+      const parent = data.parent_path !== undefined
+        ? resolveSlotPath(state.subworkflowContexts, data.parent_path)
+        : null;
+      const nodes = parent ? (parent.indexPath.length ? resolveMutableContext(state, parent.indexPath)?.nodes : state.nodes) : state.nodes;
+      const item = nodes?.[data.agent_name]?.for_each_items?.find((i) => i.index === data.iteration! - 1);
+      if (item && data.slot_key) item.slotKey = data.slot_key;
+    }
 
     const ctx = createSubworkflowContext(
       data.agent_name,

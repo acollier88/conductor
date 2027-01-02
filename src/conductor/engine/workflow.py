@@ -12423,14 +12423,16 @@ class WorkflowEngine:
         visible_slots = [redactor.scrub(f"{for_each_group.name}[{key}]") for key in item_keys]
         reserved_slots = set(visible_slots)
         used_slots: set[str] = set()
+        next_suffix: dict[str, int] = {}
         item_slots: list[str] = []
         for index, (key, visible) in enumerate(zip(item_keys, visible_slots, strict=True)):
             slot = visible
             if slot in used_slots:
-                suffix = index
+                suffix = max(index, next_suffix.get(key, 0))
                 while slot in reserved_slots or slot in used_slots:
                     slot = redactor.scrub(f"{for_each_group.name}[{key}#{suffix}]")
                     suffix += 1
+                next_suffix[key] = suffix
             used_slots.add(slot)
             item_slots.append(slot)
 
@@ -12467,6 +12469,11 @@ class WorkflowEngine:
                     "group_name": for_each_group.name,
                     "item_key": key,
                     "index": index,
+                    **(
+                        {"slot_key": item_slots[index]}
+                        if isinstance(for_each_group.agent, WorkflowStepDef)
+                        else {}
+                    ),
                 },
             )
 
@@ -12554,6 +12561,7 @@ class WorkflowEngine:
                             "group_name": for_each_group.name,
                             "item_key": key,
                             "index": index,
+                            "slot_key": iteration_slot_key,
                             "elapsed": _item_elapsed,
                             "tokens": child_usage.total_tokens,
                             "cost_usd": child_usage.total_cost_usd or 0.0,
@@ -12808,6 +12816,11 @@ class WorkflowEngine:
                         "group_name": for_each_group.name,
                         "item_key": key,
                         "index": index,
+                        **(
+                            {"slot_key": item_slots[index]}
+                            if isinstance(for_each_group.agent, WorkflowStepDef)
+                            else {}
+                        ),
                         "elapsed": _item_elapsed,
                         "error_type": type(e).__name__,
                         "message": str(e),

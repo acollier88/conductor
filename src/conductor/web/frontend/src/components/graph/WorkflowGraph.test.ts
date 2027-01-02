@@ -115,6 +115,19 @@ describe('graph and pending decisions DOM regressions', () => {
     expect(host.querySelector('[data-node="::child"]')?.getAttribute('data-selected')).toBe('true');
   });
 
+  it('cancels a queued reveal when the user selects another graph node', () => {
+    vi.useFakeTimers();
+    start(); mount(true);
+    click('button[aria-label*="Reveal pending decision"]');
+    expect(useWorkflowStore.getState().revealRequest).not.toBeNull();
+    expect(useWorkflowStore.getState().selectedNode).toBe(nodeKey([0], 'gate'));
+    click('[data-node="::other"]');
+    act(() => vi.advanceTimersByTime(100));
+    expect(useWorkflowStore.getState().revealRequest).toBeNull();
+    expect(useWorkflowStore.getState().selectedNode).toBe(nodeKey([], 'other'));
+    expect(flow.camera.fitView).not.toHaveBeenCalled();
+  });
+
   it('cancels a late deep link when the graph is clicked, without a reveal or banner', () => {
     vi.useFakeTimers(); window.history.replaceState({}, '', '/?agent=late');
     start(); mount();

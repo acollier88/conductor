@@ -621,6 +621,7 @@ export interface ForEachItemStartedData {
   group_name: string;
   item_key: string;
   index: number;
+  slot_key?: string;
   item?: unknown;
 }
 
@@ -636,6 +637,7 @@ export interface ForEachItemCompletedData {
   group_name: string;
   item_key: string;
   index: number;
+  slot_key?: string;
   elapsed?: number;
   tokens?: number;
   cost_usd?: number;
@@ -652,6 +654,7 @@ export interface ForEachItemFailedData {
   group_name: string;
   item_key: string;
   index: number;
+  slot_key?: string;
   elapsed?: number;
   error_type?: string;
   message?: string;

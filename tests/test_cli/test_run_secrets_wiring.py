@@ -9,6 +9,7 @@ are cleared (with the contextvar restored via token) in the outermost finally.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
 import sys
@@ -192,6 +193,86 @@ async def test_run_injects_cli_owned_pair_and_cleans_up(
     assert redaction.current() is None
     with pytest.raises(ConfigurationError, match="has not been resolved"):
         cache.secret_for("token")
+
+
+@pytest.mark.asyncio
+async def test_fresh_web_run_attaches_the_engines_redactor_to_dashboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conductor.cli.run import run_workflow_async
+    from conductor.engine.workflow import WorkflowEngine
+    from conductor.web.server import WebDashboard
+
+    secret = "fresh-web-run-secret"
+    monkeypatch.setenv(_CLI_TOKEN_VAR, secret)
+    body = _PLAIN_WORKFLOW.replace(
+        "  entry_point: mark\n", "  entry_point: mark\n  input:\n    value: {type: string}\n"
+    ).replace(
+        "output:\n",
+        "  - name: unused\n"
+        "    type: script\n"
+        "    command: echo\n"
+        "    execution:\n"
+        "      secrets:\n"
+        "        - {ref: token, scope: script, delivery: {env: DELIVERED_TOKEN}}\n"
+        "output:\n",
+    )
+    wf_path = _write_workflow(tmp_path, body)
+    _write_environment(tmp_path)
+    order: list[str] = []
+    dashboards: list[WebDashboard] = []
+    dashboard_redactors: list[RunRedactor | None] = []
+    engine_redactors: list[RunRedactor] = []
+
+    async def start(self: WebDashboard) -> None:
+        order.append("dashboard_start")
+        dashboards.append(self)
+
+    real_set_redactor = WebDashboard.set_redactor
+    real_init = WorkflowEngine.__init__
+    real_run = WorkflowEngine.run
+
+    def set_redactor(self: WebDashboard, redactor: RunRedactor | None) -> None:
+        order.append("dashboard_redactor")
+        dashboard_redactors.append(redactor)
+        real_set_redactor(self, redactor)
+
+    def init(self: WorkflowEngine, *args: Any, **kwargs: Any) -> None:
+        order.append("engine_init")
+        real_init(self, *args, **kwargs)
+
+    async def run(self: WorkflowEngine, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        order.append("engine_run")
+        engine_redactors.append(self._execution_session.redactor)
+        assert engine_redactors[-1].scrub(secret) == REDACTED_MARKER
+        return await real_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(WebDashboard, "start", start)
+    monkeypatch.setattr(WebDashboard, "stop", AsyncMock())
+    monkeypatch.setattr(WebDashboard, "wait_for_stop", AsyncMock(side_effect=asyncio.Event().wait))
+    monkeypatch.setattr(WebDashboard, "set_redactor", set_redactor)
+    monkeypatch.setattr(WorkflowEngine, "__init__", init)
+    monkeypatch.setattr(WorkflowEngine, "run", run)
+
+    result = await run_workflow_async(
+        wf_path,
+        {"value": secret},
+        environment="demo",
+        web=True,
+        web_port=0,
+        exit_on_completion=True,
+    )
+
+    assert result == {"result": "ok"}
+    assert order == ["dashboard_start", "dashboard_redactor", "engine_init", "engine_run"]
+    assert len(dashboards) == len(dashboard_redactors) == len(engine_redactors) == 1
+    assert dashboards[0]._redactor is dashboard_redactors[0] is engine_redactors[0]
+    assert dashboards[0]._emitter._redactor is engine_redactors[0]
+    started = next(
+        event for event in dashboards[0]._event_history if event["type"] == "workflow_started"
+    )
+    assert started["data"]["inputs"] == {"value": REDACTED_MARKER}
+    assert not engine_redactors[0].active
 
 
 @pytest.mark.asyncio

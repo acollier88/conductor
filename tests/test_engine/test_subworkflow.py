@@ -45,6 +45,7 @@ from conductor.fleet.history import _scan_history_events
 from conductor.fleet.summary import _scan_agent_details, _scan_events
 from conductor.providers.base import AgentOutput
 from conductor.providers.copilot import CopilotProvider
+from tests.test_web.conftest import make_client
 
 
 @pytest.fixture
@@ -2629,6 +2630,196 @@ async def _wait_for_event(engine, events, event_type: str, predicate=lambda data
 
 
 class TestDuplicateForEachGateSlots:
+    async def test_workflow_input_mapping_failure_emits_started_then_failed_for_each_item(
+        self, tmp_path: Path
+    ) -> None:
+        events, _, engine = self._setup(tmp_path, ("first", "second"))
+        group = engine.config.for_each[0]
+        group.failure_mode = "all_or_nothing"
+        group.max_concurrent = 1
+        assert isinstance(group.agent, WorkflowStepDef)
+        group.agent.input_mapping = {"item": "{{ missing.value }}"}
+
+        with pytest.raises(ExecutionError, match="failed"):
+            await engine.run({})
+
+        item_events = [
+            (event.type, event.data)
+            for event in events
+            if event.type in ("for_each_item_started", "for_each_item_failed")
+        ]
+        assert [(kind, data["item_key"], data["slot_key"]) for kind, data in item_events] == [
+            ("for_each_item_started", "first", "batch[first]"),
+            ("for_each_item_failed", "first", "batch[first]"),
+            ("for_each_item_started", "second", "batch[second]"),
+            ("for_each_item_failed", "second", "batch[second]"),
+        ]
+        assert all(
+            "input_mapping key 'item'" in data["message"]
+            for kind, data in item_events
+            if kind == "for_each_item_failed"
+        )
+        assert not any(event.type == "subworkflow_started" for event in events)
+
+    async def test_parked_gate_status_scrubs_a_secret_learned_after_registration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from typer.testing import CliRunner
+
+        from conductor.cli.app import app
+        from conductor.config.loader import load_config
+        from conductor.redaction import RunRedactor
+
+        secret = "late-private-key-123"
+        monkeypatch.setenv("GATE_KEY_A", secret)
+        redactor = RunRedactor()
+        events, dashboard, engine = self._setup(
+            tmp_path, (secret,), redactor=redactor, secret_environment=True
+        )
+        dashboard.set_redactor(redactor)
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await _wait_for_event(engine, events, "gate_presented")
+            gate = dashboard.gate_status_payload()["gates"][0]
+            assert gate["subworkflow_path"] == [f"batch[{secret}]"]
+            other = _write_yaml(
+                tmp_path / "other.yaml",
+                """
+                workflow: {name: other, entry_point: unused}
+                agents:
+                  - name: unused
+                    type: script
+                    command: echo
+                    execution:
+                      secrets:
+                        - {ref: a, scope: script, delivery: {env: DELIVERED_A}}
+                """,
+            )
+            WorkflowEngine(
+                load_config(other),
+                engine._single_provider,
+                workflow_path=other,
+                _execution_session=engine._execution_session,
+                _subworkflow_depth=1,
+            )
+            assert redactor.scrub(secret) == "***redacted***"
+            with make_client(dashboard) as client:
+                status = client.get("/api/gate-status").json()
+                assert status["gates"][0]["subworkflow_path"] == ["batch[***redacted***]"]
+                assert status["gates"][0]["prompt_id"] == gate["prompt_id"]
+                rejected = client.post(
+                    "/api/gate-respond",
+                    json={
+                        "agent_name": "review",
+                        "prompt_id": "wrong",
+                        "selected_value": "approve",
+                    },
+                )
+                assert rejected.status_code == 409
+                assert secret not in rejected.text
+            response = MagicMock()
+            response.status_code = 200
+            response.json.return_value = status
+            with patch("httpx.get", return_value=response), patch("httpx.post") as post:
+                result = CliRunner().invoke(
+                    app, ["gate", "respond", "-p", "8080", "-c", "approve", "--agent", "wrong"]
+                )
+            assert result.exit_code == 1
+            assert secret not in result.output
+            assert "batch[***redacted***]" in result.output
+            post.assert_not_called()
+            assert dashboard.submit_gate_response(
+                {
+                    "agent_name": "review",
+                    "prompt_id": gate["prompt_id"],
+                    "selected_value": "approve",
+                }
+            ).accepted
+            await asyncio.wait_for(run, timeout=5)
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    async def test_suffix_search_work_is_linear_with_reserved_real_keys(
+        self, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from conductor.redaction import RunRedactor
+
+        count = 50
+        keys = ("same",) * count + tuple(f"same#{i}" for i in range(1, count))
+        redactor = RunRedactor()
+        events, dashboard, engine = self._setup(tmp_path, keys, redactor=redactor)
+        with patch.object(redactor, "scrub", wraps=redactor.scrub) as scrub:
+            run = asyncio.create_task(engine.run({}))
+            try:
+                await _wait_for_event(
+                    engine,
+                    events,
+                    "gate_presented",
+                    lambda data: sum(e.type == "gate_presented" for e in events) == len(keys),
+                )
+                starts = sorted(
+                    (e.data for e in events if e.type == "subworkflow_started"),
+                    key=lambda data: data["iteration"],
+                )
+                slots = [data["slot_key"] for data in starts]
+                assert slots == (
+                    ["batch[same]"]
+                    + [f"batch[same#{i}]" for i in range(count, 2 * count - 1)]
+                    + [f"batch[same#{i}]" for i in range(1, count)]
+                )
+                assert scrub.call_count < 8 * len(keys)
+                for gate in dashboard.gate_status_payload()["gates"]:
+                    assert dashboard.submit_gate_response(
+                        {
+                            "agent_name": gate["agent_name"],
+                            "prompt_id": gate["prompt_id"],
+                            "selected_value": "approve",
+                        }
+                    ).accepted
+                await asyncio.wait_for(run, timeout=5)
+            finally:
+                if not run.done():
+                    run.cancel()
+                    await asyncio.gather(run, return_exceptions=True)
+
+    async def test_workflow_item_events_carry_engine_slot_without_changing_output_key(
+        self, tmp_path: Path
+    ) -> None:
+        events, dashboard, engine = self._setup(tmp_path, ("same", "same"))
+        run = asyncio.create_task(engine.run({}))
+        try:
+            await _wait_for_event(
+                engine,
+                events,
+                "gate_presented",
+                lambda data: sum(e.type == "gate_presented" for e in events) == 2,
+            )
+            items = [e.data for e in events if e.type == "for_each_item_started"]
+            assert [(i["item_key"], i["slot_key"]) for i in items] == [
+                ("same", "batch[same]"),
+                ("same", "batch[same#1]"),
+            ]
+            for gate in dashboard.gate_status_payload()["gates"]:
+                assert dashboard.submit_gate_response(
+                    {
+                        "agent_name": gate["agent_name"],
+                        "prompt_id": gate["prompt_id"],
+                        "selected_value": "approve",
+                    }
+                ).accepted
+            await asyncio.wait_for(run, timeout=5)
+            assert list(engine.context.to_dict()["agent_outputs"]["batch"]["outputs"]) == ["same"]
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
     @pytest.mark.parametrize("key_by", [False, True])
     async def test_unique_or_index_slots_and_output_keys_are_unchanged(
         self, tmp_path: Path, key_by: bool
@@ -2883,7 +3074,22 @@ class TestDuplicateForEachGateSlots:
                 await asyncio.gather(run, return_exceptions=True)
 
     @staticmethod
-    def _setup(tmp_path: Path, keys: tuple[str, ...], *, redactor=None, nested=False, key_by=True):
+    def _setup(
+        tmp_path: Path,
+        keys: tuple[str, ...],
+        *,
+        redactor=None,
+        nested=False,
+        key_by=True,
+        secret_environment=False,
+    ):
+        from conductor.config.environment import (
+            EnvironmentDocument,
+            ProfileDefinition,
+            ResolvedEnvironment,
+            SecretBinding,
+            SecretBindingSource,
+        )
         from conductor.engine.workflow import RunContext
         from conductor.web.server import WebDashboard
 
@@ -2985,11 +3191,27 @@ class TestDuplicateForEachGateSlots:
         if redactor is not None:
 
             def _register(event):
-                if event.type == "workflow_started":
+                if event.type == "workflow_started" and event.data.get("name") == "parent":
                     redactor.register(keys)
 
-            emitter.subscribe(_register)
+            if all(key.startswith("private-") for key in keys):
+                emitter.subscribe(_register)
         dashboard = WebDashboard(emitter, host="127.0.0.1", port=0)
+        environment = None
+        if secret_environment:
+            environment = ResolvedEnvironment(
+                document=EnvironmentDocument(
+                    default="default",
+                    profiles={"default": ProfileDefinition(backend="local")},
+                    secrets={
+                        "a": SecretBinding(source=SecretBindingSource(env="GATE_KEY_A")),
+                    },
+                ),
+                name="test",
+                source="path",
+                path=None,
+                digest="sha256:test",
+            )
         engine = WorkflowEngine(
             config,
             CopilotProvider(mock_handler=lambda *args: {}),
@@ -2998,6 +3220,7 @@ class TestDuplicateForEachGateSlots:
             web_dashboard=dashboard,
             run_context=RunContext(bg_mode=True),
             redactor=redactor,
+            execution_environment=environment,
         )
         return events, dashboard, engine
 

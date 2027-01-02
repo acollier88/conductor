@@ -24,6 +24,45 @@ beforeEach(() => {
   useWorkflowStore.setState(useWorkflowStore.getInitialState(), true);
 });
 
+describe('for-each item slots and user selection', () => {
+  it('keeps duplicate item keys but stores and uses their distinct engine slots', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    processEvent(event('workflow_started', { name: 'root', agents: [], routes: [], for_each_groups: [{ name: 'batch' }], entry_point: 'batch' }));
+    processEvent(event('for_each_item_started', { group_name: 'batch', item_key: 'same', index: 0, slot_key: 'batch[same]' }));
+    processEvent(event('for_each_item_started', { group_name: 'batch', item_key: 'same', index: 1, slot_key: 'batch[same#1]' }));
+    processEvent(event('for_each_item_completed', { group_name: 'batch', item_key: 'same', index: 1, output: 'second' }));
+    const items = useWorkflowStore.getState().nodes.batch!.for_each_items!;
+    expect(items.map((i) => [i.key, i.slotKey, i.status])).toEqual([
+      ['same', 'batch[same]', 'running'], ['same', 'batch[same#1]', 'completed'],
+    ]);
+    expect(items[1]?.output).toBe('second');
+    processEvent(event('for_each_item_failed', { group_name: 'batch', item_key: 'same', index: 1, message: 'second failed' }));
+    expect(useWorkflowStore.getState().nodes.batch!.for_each_items!.map((i) => [i.status, i.error_message])).toEqual([
+      ['running', undefined], ['failed', 'second failed'],
+    ]);
+  });
+
+  it('learns slots from subworkflow events for old item recordings', () => {
+    const { processEvent } = useWorkflowStore.getState();
+    processEvent(event('workflow_started', { name: 'root', agents: [], routes: [], for_each_groups: [{ name: 'batch' }], entry_point: 'batch' }));
+    processEvent(event('for_each_item_started', { group_name: 'batch', item_key: 'same', index: 0 }));
+    processEvent(event('for_each_item_started', { group_name: 'batch', item_key: 'same', index: 1 }));
+    processEvent(event('subworkflow_started', { agent_name: 'batch', item_key: 'same', iteration: 2, workflow: 'child.yaml', slot_key: 'batch[same#1]', parent_path: [] }));
+    expect(useWorkflowStore.getState().nodes.batch!.for_each_items![1]?.slotKey).toBe('batch[same#1]');
+  });
+
+  it('clears a queued reveal for user selection, not programmatic selection', () => {
+    const state = useWorkflowStore.getState();
+    const target = { contextPath: [], selectedNodeId: '::first', centerNodeId: '::first' };
+    state.requestNodeReveal(target);
+    state.selectNode('::programmatic', false);
+    expect(useWorkflowStore.getState().revealRequest?.selectedNodeId).toBe('::first');
+    state.selectNode('::other');
+    expect(useWorkflowStore.getState().revealRequest).toBeNull();
+    expect(useWorkflowStore.getState().selectedNode).toBe('::other');
+  });
+});
+
 describe('workflow-store processEvent — subworkflowContexts reactivity (#307)', () => {
   it('keeps a root-level node "completed" (and produces a fresh reference) across an adjacent subworkflow_started/completed pair', () => {
     const { processEvent } = useWorkflowStore.getState();

@@ -444,7 +444,7 @@ function WorkflowGraphInner() {
   // Auto-select failed agent when workflow fails (root-level failing agent).
   useEffect(() => {
     if (workflowStatus === 'failed' && workflowFailedAgent) {
-      selectNode(nodeKey([], workflowFailedAgent));
+      selectNode(nodeKey([], workflowFailedAgent), false);
     }
   }, [workflowStatus, workflowFailedAgent, selectNode]);
 

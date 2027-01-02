@@ -178,10 +178,8 @@ class WebDashboard:
         self._guidance_sink: Callable[[str], int] | None = None
 
         # Run-scoped secret redactor (secrets contract). Replay seeding
-        # appends straight to ``_event_history``, bypassing the emitter's
-        # scrub, so the replay methods pass each payload through this when
-        # active. Live events need nothing here — the emitter scrubs them
-        # upstream before ``_on_event`` ever sees them.
+        # bypasses the emitter's scrub; parked gate paths also need scrubbing
+        # when status is read. Live events are already scrubbed by the emitter.
         self._redactor: RunRedactor | None = None
 
         # Pre-sink latch — guidance submitted during the startup window
@@ -1649,15 +1647,19 @@ class WebDashboard:
                 payload["timeout"] = dict(reg.timeout or {})
         return payload
 
-    @staticmethod
-    def _gate_status_entry(registration: GateRegistration) -> dict[str, Any]:
+    def _gate_status_entry(self, registration: GateRegistration) -> dict[str, Any]:
         """Serialize one open gate for ``/api/gate-status``."""
+        path = registration.subworkflow_path
         payload: dict[str, Any] = {
             "agent_name": registration.agent_name,
             "prompt_id": registration.prompt_id,
             "step_type": registration.step_type,
             "timed": registration.timed,
-            "subworkflow_path": list(registration.subworkflow_path),
+            "subworkflow_path": (
+                self._redactor.scrub(path)
+                if self._redactor is not None and self._redactor.active
+                else list(path)
+            ),
         }
         if registration.timed:
             payload["activation_id"] = registration.activation_id
@@ -2241,14 +2243,12 @@ class WebDashboard:
                 sink(text)
 
     def set_redactor(self, redactor: RunRedactor | None) -> None:
-        """Attach the run-scoped secret redactor used for replay seeding.
+        """Attach the run-scoped secret redactor for live gate status and replay.
 
-        Called by ``resume_workflow_async`` before any replay so payloads
-        read from the prior run's JSONL log (or synthesised from the restored
-        context, whose ``agent_outputs`` can carry declared secret values)
-        are scrubbed before they land in ``_event_history``. Identity
-        passthrough when the redactor is inactive, so a secret-less resume
-        stays byte-identical.
+        The CLI attaches it for fresh and resumed runs. Replay payloads and
+        archived log downloads are scrubbed; parked gate registrations can
+        also learn secrets after presentation. Identity passthrough when the
+        redactor is inactive, so secret-less runs stay byte-identical.
 
         Args:
             redactor: The run's redactor, or None to detach.

@@ -2874,6 +2874,8 @@ async def run_workflow_async(
         secret_cache, secret_redactor, secret_uses = _prepare_run_secrets(
             config, resolved_environment, emitter
         )
+        if dashboard is not None:
+            dashboard.set_redactor(secret_redactor)
         # The contextvar token is captured BEFORE any sink below can emit
         # (inputs print, MCP build, engine events) and is restored in the
         # outermost finally — token discipline, never ``set_current(None)``.
